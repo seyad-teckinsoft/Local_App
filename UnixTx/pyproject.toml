@@ -1,5 +1,5 @@
 [project]
-name = "PySide Widgets Project"
+name = "Unix-Tx"
 
 [tool.pyside6-project]
-files = ["mainwindow.py", "form.ui"]
+files = ["main.py", "app.py","device_manager.py","dialogs.py", "editor.py", "ssh_manager.py", "transfer_manager.py"]

@@ -1,5 +1,6 @@
 import os
 import sys
+import shlex
 from pathlib import Path
 
 from PySide6.QtCore import Qt, QProcess, QSettings
@@ -41,6 +42,7 @@ class MainWindow(QMainWindow):
         self.transfer = TransferManager(self)
 
         self.connected_device = None
+        self._pending_service_install = None
 
         self._build_ui()
         self._build_menus()
@@ -119,6 +121,7 @@ class MainWindow(QMainWindow):
         self.file_menu = bar.addMenu("File")
         self.connect_menu = bar.addMenu("Connect")
         self.tx_menu = bar.addMenu("Tx")
+        self.service_menu = bar.addMenu("Service")
 
         action = QAction("Open File...", self)
         action.setShortcut(QKeySequence("Ctrl+O"))
@@ -175,6 +178,45 @@ class MainWindow(QMainWindow):
         self.tx_cancel.triggered.connect(self.transfer.cancel)
         self.tx_menu.addAction(self.tx_cancel)
 
+        # ---------------- Service menu ----------------
+        self.service_install = QAction("Create / Install Service...", self)
+        self.service_install.triggered.connect(self.create_service)
+        self.service_menu.addAction(self.service_install)
+
+        self.service_menu.addSeparator()
+
+        self.service_start = QAction("Start Service...", self)
+        self.service_start.triggered.connect(lambda: self.service_action("start"))
+        self.service_menu.addAction(self.service_start)
+
+        self.service_stop = QAction("Stop Service...", self)
+        self.service_stop.triggered.connect(lambda: self.service_action("stop"))
+        self.service_menu.addAction(self.service_stop)
+
+        self.service_restart = QAction("Restart Service...", self)
+        self.service_restart.triggered.connect(lambda: self.service_action("restart"))
+        self.service_menu.addAction(self.service_restart)
+
+        self.service_menu.addSeparator()
+
+        self.service_enable = QAction("Enable Service...", self)
+        self.service_enable.triggered.connect(lambda: self.service_action("enable"))
+        self.service_menu.addAction(self.service_enable)
+
+        self.service_disable = QAction("Disable Service...", self)
+        self.service_disable.triggered.connect(lambda: self.service_action("disable"))
+        self.service_menu.addAction(self.service_disable)
+
+        self.service_status = QAction("Service Status...", self)
+        self.service_status.triggered.connect(lambda: self.service_action("status"))
+        self.service_menu.addAction(self.service_status)
+
+        self.service_menu.addSeparator()
+
+        self.service_reload = QAction("Daemon Reload", self)
+        self.service_reload.triggered.connect(self.daemon_reload)
+        self.service_menu.addAction(self.service_reload)
+
         self.connect_menu.aboutToShow.connect(
             self._refresh_connect_menu
         )
@@ -184,6 +226,11 @@ class MainWindow(QMainWindow):
         self.ssh.connected.connect(self._ssh_connected)
         self.ssh.failed.connect(self._ssh_failed)
         self.ssh.disconnected.connect(self._update_status)
+        self.ssh.command_started.connect(
+            lambda command: self._log(f"SSH command: {command}")
+        )
+        self.ssh.command_output.connect(self._log)
+        self.ssh.command_finished.connect(self._service_command_finished)
 
         self.transfer.started.connect(
             lambda source, target: self._transfer_started(source, target)
@@ -736,6 +783,25 @@ class MainWindow(QMainWindow):
 
         self._log(message)
 
+        if self._pending_service_install and self._pending_service_install.get("stage") == "transfer":
+            if success:
+                self._pending_service_install["stage"] = "daemon-reload"
+                self._service_command_context = {
+                    "action": "daemon-reload",
+                    "service": self._pending_service_install["service"],
+                }
+                self._log("Running: systemctl daemon-reload")
+                self.ssh.run_command("systemctl daemon-reload")
+            else:
+                pending = self._pending_service_install
+                self._pending_service_install = None
+                QMessageBox.warning(
+                    self,
+                    "Service Installation Failed",
+                    message,
+                )
+            return
+
         if success:
             self.status.showMessage(
                 "Transfer completed successfully",
@@ -758,6 +824,213 @@ class MainWindow(QMainWindow):
                 "Tx Failed",
                 message,
             )
+
+    # ---------------- Systemd Service ----------------
+
+    def _service_name_from_context(self):
+        """Return a local .service filename when one is selected/open."""
+        path = self._selected_path()
+
+        if path and os.path.isfile(path) and path.lower().endswith(".service"):
+            return Path(path).name
+
+        editor = self._current_editor()
+        if editor and editor.file_path.lower().endswith(".service"):
+            return Path(editor.file_path).name
+
+        return None
+
+    def _ask_service_name(self):
+        name = self._service_name_from_context()
+        if name:
+            return name
+
+        name, ok = QInputDialog.getText(
+            self,
+            "Service Name",
+            "Systemd service name (example: myapp.service):",
+        )
+
+        if not ok:
+            return None
+
+        name = name.strip()
+        if not name:
+            return None
+
+        if not name.endswith(".service"):
+            name += ".service"
+
+        # Service names are filenames. Do not allow a remote path here.
+        if "/" in name or "\\" in name or name in {".", ".."}:
+            QMessageBox.warning(
+                self,
+                "Invalid Service Name",
+                "Enter only the service filename, for example myapp.service.",
+            )
+            return None
+
+        return name
+
+    def create_service(self):
+        """Copy a local .service file to /etc/systemd/system and daemon-reload."""
+        if not self.connected_device:
+            QMessageBox.warning(self, "Not Connected", "Connect to a device first.")
+            return
+
+        source = self._selected_path()
+        if not source or not os.path.isfile(source) or not source.lower().endswith(".service"):
+            source, _ = QFileDialog.getOpenFileName(
+                self,
+                "Select systemd service file",
+                "",
+                "Systemd Service (*.service);;All Files (*)",
+            )
+
+        if not source:
+            return
+
+        if not source.lower().endswith(".service"):
+            QMessageBox.warning(
+                self,
+                "Invalid File",
+                "Please select a .service file.",
+            )
+            return
+
+        # Save an edited service file before installing it.
+        for i in range(self.tabs.count()):
+            editor = self.tabs.widget(i)
+            if getattr(editor, "file_path", "") == source and editor.document().isModified():
+                answer = QMessageBox.question(
+                    self,
+                    "Unsaved Changes",
+                    "The service file has unsaved changes. Save before installing?",
+                    QMessageBox.StandardButton.Save | QMessageBox.StandardButton.Cancel,
+                )
+                if answer == QMessageBox.StandardButton.Cancel:
+                    return
+                try:
+                    editor.save()
+                except OSError as exc:
+                    QMessageBox.critical(self, "Save Failed", str(exc))
+                    return
+                break
+
+        service_name = Path(source).name
+        remote_dir = "/etc/systemd/system/"
+
+        self._pending_service_install = {
+            "source": source,
+            "service": service_name,
+            "stage": "transfer",
+        }
+
+        self._log(f"Installing service: {service_name}")
+        self._log(f"Destination: {self.connected_device['user']}@{self.connected_device['host']}:{remote_dir}")
+
+        if not self.transfer.transfer(source, self.connected_device, remote_dir):
+            self._pending_service_install = None
+
+    def _run_service_command(self, action, service_name=None):
+        if not self.connected_device:
+            QMessageBox.warning(self, "Not Connected", "Connect to a device first.")
+            return
+
+        if action == "daemon-reload":
+            command = "systemctl daemon-reload"
+        else:
+            service_name = service_name or self._ask_service_name()
+            if not service_name:
+                return
+
+            safe_name = shlex.quote(service_name)
+            commands = {
+                "start": f"systemctl start {safe_name}",
+                "stop": f"systemctl stop {safe_name}",
+                "restart": f"systemctl restart {safe_name}",
+                "enable": f"systemctl enable {safe_name}",
+                "disable": f"systemctl disable {safe_name}",
+                "status": f"systemctl status --no-pager --full {safe_name}",
+            }
+            command = commands[action]
+
+        self._service_command_context = {
+            "action": action,
+            "service": service_name,
+        }
+        self.ssh.run_command(command)
+
+    def service_action(self, action):
+        service_name = self._ask_service_name()
+        if service_name:
+            self._run_service_command(action, service_name)
+
+    def daemon_reload(self):
+        self._run_service_command("daemon-reload")
+
+    def _service_command_finished(self, exit_code, stdout, stderr):
+        context = getattr(self, "_service_command_context", None)
+
+        if stdout:
+            self._log(stdout)
+        if stderr:
+            self._log(stderr)
+
+        # Service installation is a two-step operation:
+        # scp -> daemon-reload. Only report success after both succeed.
+        if self._pending_service_install and self._pending_service_install.get("stage") == "daemon-reload":
+            pending = self._pending_service_install
+            self._pending_service_install = None
+
+            if exit_code == 0:
+                self._log(f"Service installed and daemon reloaded: {pending['service']}")
+                self.status.showMessage(
+                    f"Service installed: {pending['service']}",
+                    5000,
+                )
+                QMessageBox.information(
+                    self,
+                    "Service Installed",
+                    f"{pending['service']} was copied to /etc/systemd/system/\n\n"
+                    "systemd daemon-reload completed successfully.",
+                )
+            else:
+                self._log(f"daemon-reload failed with exit code {exit_code}")
+                QMessageBox.warning(
+                    self,
+                    "Service Installation Failed",
+                    stderr or stdout or f"daemon-reload failed with exit code {exit_code}.",
+                )
+            self._service_command_context = None
+            return
+
+        if not context:
+            return
+
+        action = context.get("action")
+        service = context.get("service") or ""
+
+        # status can return non-zero when the service is inactive/failed;
+        # its output is still useful, so do not label it as a command error.
+        if action == "status":
+            self.status.showMessage(f"Status checked: {service}", 4000)
+            self._service_command_context = None
+            return
+
+        if exit_code == 0:
+            self.status.showMessage(
+                f"systemctl {action} successful: {service}",
+                5000,
+            )
+        else:
+            QMessageBox.warning(
+                self,
+                "systemd Command Failed",
+                stderr or stdout or f"systemctl {action} failed with exit code {exit_code}.",
+            )
+
+        self._service_command_context = None
 
     # ---------------- Context menu ----------------
 
@@ -831,6 +1104,14 @@ class MainWindow(QMainWindow):
             self.connection_status.setText(
                 "⚪ Not connected"
             )
+
+        service_enabled = bool(self.connected_device)
+        for action in (
+            self.service_install, self.service_start, self.service_stop,
+            self.service_restart, self.service_enable, self.service_disable,
+            self.service_status, self.service_reload
+        ):
+            action.setEnabled(service_enabled)
 
         editor = self._current_editor()
 
