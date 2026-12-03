@@ -4,7 +4,7 @@ import shlex
 from pathlib import Path
 
 from PySide6.QtCore import Qt, QProcess, QSettings, QTimer
-from PySide6.QtGui import QAction, QKeySequence
+from PySide6.QtGui import QAction, QActionGroup, QColor, QKeySequence, QPalette
 from PySide6.QtWidgets import (
     QApplication,
     QFileDialog,
@@ -53,7 +53,19 @@ class MainWindow(QMainWindow):
         self._build_ui()
         self._build_menus()
         self._connect_signals()
-        self._apply_style()
+        self.settings = QSettings()
+        saved_theme = self.settings.value("appearance/theme", "system")
+        self._theme_mode = saved_theme if saved_theme in {"system", "light", "dark"} else "system"
+        self._sync_theme_actions()
+        self._apply_theme(self._theme_mode)
+        app = QApplication.instance()
+        if app is not None:
+            style_hints = app.styleHints()
+            if hasattr(style_hints, "colorSchemeChanged"):
+                style_hints.colorSchemeChanged.connect(
+                    lambda: self._apply_theme(self._theme_mode)
+                    if self._theme_mode == "system" else None
+                )
         self._refresh_connect_menu()
         self._update_status()
 
@@ -101,6 +113,7 @@ class MainWindow(QMainWindow):
         right_layout.addWidget(self.tabs)
 
         self.log = QPlainTextEdit()
+        self.log.setObjectName("logOutput")
         self.log.setReadOnly(True)
         self.log.setMaximumBlockCount(1000)
         self.log.setFixedHeight(120)
@@ -129,6 +142,24 @@ class MainWindow(QMainWindow):
         self.device_menu = bar.addMenu("Device")
         self.tx_menu = bar.addMenu("Tx")
         self.service_menu = bar.addMenu("Service")
+        self.view_menu = bar.addMenu("View")
+
+        theme_group = QActionGroup(self)
+        theme_group.setExclusive(True)
+        self.theme_actions = {}
+        for mode, label in (
+            ("system", "Use System Theme"),
+            ("light", "Light Theme"),
+            ("dark", "Dark Theme"),
+        ):
+            action = QAction(label, self)
+            action.setCheckable(True)
+            action.triggered.connect(
+                lambda checked=False, selected=mode: self._set_theme(selected)
+            )
+            theme_group.addAction(action)
+            self.view_menu.addAction(action)
+            self.theme_actions[mode] = action
 
         action = QAction("Open File...", self)
         action.setShortcut(QKeySequence("Ctrl+O"))
@@ -267,50 +298,163 @@ class MainWindow(QMainWindow):
         self.transfer.output.connect(self._log)
         self.transfer.finished.connect(self._transfer_finished)
 
-    def _apply_style(self):
-        self.setStyleSheet("""
-            QMainWindow {
-                background: #f5f5f5;
-            }
+    def _sync_theme_actions(self):
+        action = self.theme_actions.get(self._theme_mode)
+        if action:
+            action.setChecked(True)
 
-            QMenuBar {
-                background: #eeeeee;
-                border-bottom: 1px solid #cccccc;
-            }
+    def _set_theme(self, mode):
+        self._theme_mode = mode
+        self.settings.setValue("appearance/theme", mode)
+        self._sync_theme_actions()
+        self._apply_theme(mode)
 
-            QMenuBar::item {
+    def _system_theme_is_dark(self):
+        app = QApplication.instance()
+        if app is not None:
+            style_hints = app.styleHints()
+            color_scheme = getattr(style_hints, "colorScheme", None)
+            if callable(color_scheme):
+                scheme = color_scheme()
+                color_schemes = getattr(Qt, "ColorScheme", None)
+                if color_schemes is not None:
+                    if scheme == getattr(color_schemes, "Dark", object()):
+                        return True
+                    if scheme == getattr(color_schemes, "Light", object()):
+                        return False
+        palette = app.palette() if app is not None else self.palette()
+        return palette.color(QPalette.ColorRole.Window).lightness() < 128
+
+    def _apply_theme(self, mode):
+        dark = mode == "dark" or (
+            mode == "system" and self._system_theme_is_dark()
+        )
+        app = QApplication.instance()
+
+        if dark:
+            window = "#252526"
+            base = "#1e1e1e"
+            panel = "#2d2d30"
+            text = "#d4d4d4"
+            muted = "#a0a0a0"
+            border = "#454545"
+            selected = "#094771"
+            hover = "#37373d"
+        else:
+            window = "#f5f5f5"
+            base = "#ffffff"
+            panel = "#eeeeee"
+            text = "#1e1e1e"
+            muted = "#555555"
+            border = "#cccccc"
+            selected = "#d9e8ff"
+            hover = "#e6e6e6"
+
+        palette = QPalette()
+        palette.setColor(QPalette.ColorRole.Window, QColor(window))
+        palette.setColor(QPalette.ColorRole.WindowText, QColor(text))
+        palette.setColor(QPalette.ColorRole.Base, QColor(base))
+        palette.setColor(QPalette.ColorRole.AlternateBase, QColor(panel))
+        palette.setColor(QPalette.ColorRole.ToolTipBase, QColor(panel))
+        palette.setColor(QPalette.ColorRole.ToolTipText, QColor(text))
+        palette.setColor(QPalette.ColorRole.Text, QColor(text))
+        palette.setColor(QPalette.ColorRole.Button, QColor(panel))
+        palette.setColor(QPalette.ColorRole.ButtonText, QColor(text))
+        palette.setColor(QPalette.ColorRole.BrightText, QColor("#ff0000"))
+        palette.setColor(QPalette.ColorRole.Highlight, QColor(selected))
+        palette.setColor(QPalette.ColorRole.HighlightedText, QColor("#ffffff" if dark else "#000000"))
+        palette.setColor(QPalette.ColorRole.PlaceholderText, QColor(muted))
+        if app is not None:
+            app.setPalette(palette)
+
+        self.setStyleSheet(f"""
+            QMainWindow, QWidget {{
+                background: {window};
+                color: {text};
+            }}
+            QMenuBar {{
+                background: {panel};
+                border-bottom: 1px solid {border};
+            }}
+            QMenuBar::item {{
                 padding: 7px 16px;
-            }
-
-            QMenuBar::item:selected {
-                background: #d9e8ff;
-            }
-
-            QTreeView {
-                background: white;
-                border: 1px solid #cccccc;
-            }
-
-            QPlainTextEdit {
-                background: #1e1e1e;
-                color: #d4d4d4;
-                border: 1px solid #cccccc;
-                selection-background-color: #264f78;
-            }
-
-            QTabBar::tab {
+            }}
+            QMenuBar::item:selected {{
+                background: {selected};
+            }}
+            QMenu {{
+                background: {panel};
+                border: 1px solid {border};
+            }}
+            QMenu::item:selected {{
+                background: {selected};
+            }}
+            QTreeView {{
+                background: {base};
+                alternate-background-color: {panel};
+                color: {text};
+                border: 1px solid {border};
+            }}
+            QPlainTextEdit {{
+                border: 1px solid {border};
+                selection-background-color: {selected};
+            }}
+            QPlainTextEdit#logOutput {{
+                background: {base};
+                color: {text};
+            }}
+            QPlainTextEdit#codeEditor {{
+                background: {base};
+                color: {text};
+            }}
+            QTabWidget::pane {{
+                border: 1px solid {border};
+            }}
+            QTabBar::tab {{
+                background: {panel};
+                color: {text};
                 padding: 7px 14px;
-            }
-
-            QLabel#panelTitle {
+                border: 1px solid {border};
+                border-bottom: none;
+            }}
+            QTabBar::tab:selected {{
+                background: {base};
+            }}
+            QLabel#panelTitle {{
+                color: {text};
                 font-weight: bold;
                 padding: 5px;
-            }
-
-            QStatusBar {
-                background: #eeeeee;
-            }
+            }}
+            QStatusBar {{
+                background: {panel};
+                color: {text};
+            }}
+            QDialog, QGroupBox {{
+                background: {window};
+                color: {text};
+            }}
+            QLineEdit {{
+                background: {base};
+                color: {text};
+                border: 1px solid {border};
+                padding: 4px;
+                selection-background-color: {selected};
+            }}
+            QPushButton {{
+                background: {panel};
+                color: {text};
+                border: 1px solid {border};
+                padding: 5px 10px;
+            }}
+            QPushButton:hover {{
+                background: {hover};
+            }}
         """)
+
+        for index in range(self.tabs.count()):
+            widget = self.tabs.widget(index)
+            if isinstance(widget, Editor):
+                widget.apply_theme(dark)
 
     # ---------------- File ----------------
 
@@ -368,6 +512,11 @@ class MainWindow(QMainWindow):
                 return
 
         editor = Editor(path)
+        editor.setObjectName("codeEditor")
+        dark = self._theme_mode == "dark" or (
+            self._theme_mode == "system" and self._system_theme_is_dark()
+        )
+        editor.apply_theme(dark)
 
         try:
             editor.load(path)

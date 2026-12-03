@@ -42,25 +42,26 @@ def is_text_file(path):
 
 
 class CodeHighlighter(QSyntaxHighlighter):
-    def __init__(self, document, extension):
+    def __init__(self, document, extension, dark=False):
         super().__init__(document)
         self.extension = extension.lower().lstrip(".")
+        self.dark = dark
 
         keyword = QTextCharFormat()
-        keyword.setForeground(QColor("#569CD6"))
+        keyword.setForeground(QColor("#569CD6" if dark else "#005CC5"))
         keyword.setFontWeight(QFont.Weight.Bold)
 
         string = QTextCharFormat()
-        string.setForeground(QColor("#CE9178"))
+        string.setForeground(QColor("#CE9178" if dark else "#A31515"))
 
         comment = QTextCharFormat()
-        comment.setForeground(QColor("#6A9955"))
+        comment.setForeground(QColor("#6A9955" if dark else "#008000"))
 
         number = QTextCharFormat()
-        number.setForeground(QColor("#B5CEA8"))
+        number.setForeground(QColor("#B5CEA8" if dark else "#098658"))
 
         type_fmt = QTextCharFormat()
-        type_fmt.setForeground(QColor("#4EC9B0"))
+        type_fmt.setForeground(QColor("#4EC9B0" if dark else "#267F99"))
 
         self.rules = [
             (
@@ -126,15 +127,15 @@ class CodeHighlighter(QSyntaxHighlighter):
                 self.setFormat(
                     match.capturedStart(),
                     match.capturedLength(),
-                    comment_format()
+                    comment_format(self.dark)
                 )
                 start = match.capturedStart() + max(match.capturedLength(), 1)
                 match = pattern.match(text, start)
 
 
-def comment_format():
+def comment_format(dark=False):
     fmt = QTextCharFormat()
-    fmt.setForeground(QColor("#6A9955"))
+    fmt.setForeground(QColor("#6A9955" if dark else "#008000"))
     return fmt
 
 
@@ -142,6 +143,7 @@ class Editor(QPlainTextEdit):
     def __init__(self, path=None, parent=None):
         super().__init__(parent)
         self.file_path = path or ""
+        self.dark = False
 
         self.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
         self.setFont(QFont("Consolas", 10))
@@ -181,4 +183,10 @@ class Editor(QPlainTextEdit):
         self.highlighter = CodeHighlighter(
             self.document(),
             extension,
+            self.dark,
         )
+
+    def apply_theme(self, dark):
+        self.dark = dark
+        if self.highlighter:
+            self._create_highlighter()
