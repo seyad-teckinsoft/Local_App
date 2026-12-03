@@ -3,7 +3,7 @@ import sys
 import shlex
 from pathlib import Path
 
-from PySide6.QtCore import Qt, QProcess, QSettings
+from PySide6.QtCore import Qt, QProcess, QSettings, QTimer
 from PySide6.QtGui import QAction, QKeySequence
 from PySide6.QtWidgets import (
     QApplication,
@@ -43,6 +43,12 @@ class MainWindow(QMainWindow):
 
         self.connected_device = None
         self._pending_service_install = None
+        self._opened_folder = None
+        self._service_name = None
+        self._auto_reconnect_device = None
+        self._reconnect_timer = QTimer(self)
+        self._reconnect_timer.setSingleShot(True)
+        self._reconnect_timer.timeout.connect(self._attempt_auto_reconnect)
 
         self._build_ui()
         self._build_menus()
@@ -120,6 +126,7 @@ class MainWindow(QMainWindow):
 
         self.file_menu = bar.addMenu("File")
         self.connect_menu = bar.addMenu("Connect")
+        self.device_menu = bar.addMenu("Device")
         self.tx_menu = bar.addMenu("Tx")
         self.service_menu = bar.addMenu("Service")
 
@@ -171,6 +178,10 @@ class MainWindow(QMainWindow):
         action.triggered.connect(self.transfer_current)
         self.tx_menu.addAction(action)
 
+        self.tx_open_folder = QAction("Transfer Open Folder...", self)
+        self.tx_open_folder.triggered.connect(self.transfer_open_folder)
+        self.tx_menu.addAction(self.tx_open_folder)
+
         self.tx_menu.addSeparator()
 
         self.tx_cancel = QAction("Cancel Transfer", self)
@@ -178,10 +189,28 @@ class MainWindow(QMainWindow):
         self.tx_cancel.triggered.connect(self.transfer.cancel)
         self.tx_menu.addAction(self.tx_cancel)
 
+        self.device_reboot = QAction("Reboot...", self)
+        self.device_reboot.triggered.connect(
+            lambda: self._run_power_action("reboot")
+        )
+        self.device_menu.addAction(self.device_reboot)
+
+        self.device_shutdown = QAction("Shut Down...", self)
+        self.device_shutdown.triggered.connect(
+            lambda: self._run_power_action("shutdown")
+        )
+        self.device_menu.addAction(self.device_shutdown)
+
         # ---------------- Service menu ----------------
         self.service_install = QAction("Create / Install Service...", self)
         self.service_install.triggered.connect(self.create_service)
         self.service_menu.addAction(self.service_install)
+
+        self.service_menu.addSeparator()
+
+        self.service_name_action = QAction("Set Service Name...", self)
+        self.service_name_action.triggered.connect(self._change_service_name)
+        self.service_menu.addAction(self.service_name_action)
 
         self.service_menu.addSeparator()
 
@@ -296,6 +325,8 @@ class MainWindow(QMainWindow):
 
         index = self.file_model.setRootPath(folder)
         self.file_tree.setRootIndex(index)
+        self._opened_folder = folder
+        self._update_status()
 
         self.status.showMessage(
             f"Opened folder: {folder}",
@@ -625,6 +656,7 @@ class MainWindow(QMainWindow):
         ):
             return
 
+        self._cancel_auto_reconnect()
         device = self.device_manager.devices[index]
 
         self._log(
@@ -640,6 +672,9 @@ class MainWindow(QMainWindow):
 
     def _ssh_connected(self, device):
         self.connected_device = device
+
+        if self._auto_reconnect_device:
+            self._cancel_auto_reconnect()
 
         self._log(
             f'Connected: {device["user"]}@{device["host"]}'
@@ -663,6 +698,17 @@ class MainWindow(QMainWindow):
         self._refresh_connect_menu()
         self._update_status()
 
+        if (
+            self._auto_reconnect_device
+            and device["host"] == self._auto_reconnect_device["host"]
+            and device["user"] == self._auto_reconnect_device["user"]
+        ):
+            self.connection_status.setText(
+                f'🟡 Reconnecting: {device["host"]}'
+            )
+            self._reconnect_timer.start(3000)
+            return
+
         QMessageBox.warning(
             self,
             "SSH Connection Failed",
@@ -670,6 +716,7 @@ class MainWindow(QMainWindow):
         )
 
     def disconnect(self):
+        self._cancel_auto_reconnect()
         self.ssh.disconnect_device()
         self.connected_device = None
 
@@ -744,6 +791,25 @@ class MainWindow(QMainWindow):
                     return
 
         self._start_transfer(editor.file_path)
+
+    def transfer_open_folder(self):
+        if not self._opened_folder:
+            QMessageBox.information(
+                self,
+                "No Folder Open",
+                "Open a folder in the left panel first.",
+            )
+            return
+
+        if not os.path.isdir(self._opened_folder):
+            QMessageBox.warning(
+                self,
+                "Folder Not Found",
+                f"The opened folder no longer exists:\n{self._opened_folder}",
+            )
+            return
+
+        self._start_transfer(self._opened_folder)
 
     def _start_transfer(self, source):
         if not self.connected_device:
@@ -840,15 +906,12 @@ class MainWindow(QMainWindow):
 
         return None
 
-    def _ask_service_name(self):
-        name = self._service_name_from_context()
-        if name:
-            return name
-
+    def _prompt_service_name(self, initial=""):
         name, ok = QInputDialog.getText(
             self,
             "Service Name",
             "Systemd service name (example: myapp.service):",
+            text=initial,
         )
 
         if not ok:
@@ -870,7 +933,23 @@ class MainWindow(QMainWindow):
             )
             return None
 
+        self._service_name = name
         return name
+
+    def _ask_service_name(self):
+        if self._service_name:
+            return self._service_name
+
+        name = self._service_name_from_context()
+        if name:
+            self._service_name = name
+            return name
+
+        return self._prompt_service_name()
+
+    def _change_service_name(self):
+        initial = self._service_name or self._service_name_from_context() or ""
+        self._prompt_service_name(initial)
 
     def create_service(self):
         """Copy a local .service file to /etc/systemd/system and daemon-reload."""
@@ -918,6 +997,7 @@ class MainWindow(QMainWindow):
                 break
 
         service_name = Path(source).name
+        self._service_name = service_name
         remote_dir = "/etc/systemd/system/"
 
         self._pending_service_install = {
@@ -966,6 +1046,59 @@ class MainWindow(QMainWindow):
         if service_name:
             self._run_service_command(action, service_name)
 
+    def _run_power_action(self, action):
+        if not self.connected_device:
+            QMessageBox.warning(
+                self,
+                "Not Connected",
+                "Connect to a device first.",
+            )
+            return
+
+        if (
+            self.ssh.command_process
+            and self.ssh.command_process.state()
+            != QProcess.ProcessState.NotRunning
+        ):
+            QMessageBox.warning(
+                self,
+                "Command In Progress",
+                "Wait for the current SSH command to finish before "
+                "rebooting or shutting down the device.",
+            )
+            return
+
+        is_reboot = action == "reboot"
+        operation = "reboot" if is_reboot else "shut down"
+        answer = QMessageBox.question(
+            self,
+            f"Confirm {operation.title()}",
+            f"Are you sure you want to {operation} "
+            f"{self.connected_device['name']}?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+
+        device = self.connected_device
+        command = "systemctl reboot" if is_reboot else "systemctl poweroff"
+        self._service_command_context = {
+            "action": action,
+            "service": None,
+            "device": device,
+        }
+        self._log(f"Sending {operation} command to {device['name']}.")
+        self.ssh.run_command(command)
+
+    def _attempt_auto_reconnect(self):
+        if self._auto_reconnect_device:
+            self.ssh.connect_device(self._auto_reconnect_device)
+
+    def _cancel_auto_reconnect(self):
+        self._reconnect_timer.stop()
+        self._auto_reconnect_device = None
+
     def daemon_reload(self):
         self._run_service_command("daemon-reload")
 
@@ -976,6 +1109,40 @@ class MainWindow(QMainWindow):
             self._log(stdout)
         if stderr:
             self._log(stderr)
+
+        if context and context.get("action") in {"reboot", "shutdown"}:
+            action = context["action"]
+            device = context["device"]
+            self._service_command_context = None
+
+            if exit_code not in (0, 255):
+                QMessageBox.warning(
+                    self,
+                    "Power Command Failed",
+                    stderr or stdout or
+                    f"systemctl {action} failed with exit code {exit_code}.",
+                )
+                return
+
+            QTimer.singleShot(0, self.ssh.disconnect_device)
+            self.connected_device = None
+            self._refresh_connect_menu()
+            self._update_status()
+
+            if action == "reboot":
+                self._auto_reconnect_device = device
+                self.connection_status.setText(
+                    f'🟡 Reconnecting: {device["host"]}'
+                )
+                self._reconnect_timer.start(5000)
+                self._log(
+                    f"Reboot requested. Reconnecting to {device['host']} "
+                    "when it is available."
+                )
+            else:
+                self._log(f"Shutdown requested for {device['host']}.")
+                self.status.showMessage("Shutdown command sent", 5000)
+            return
 
         # Service installation is a two-step operation:
         # scp -> daemon-reload. Only report success after both succeed.
@@ -1106,6 +1273,11 @@ class MainWindow(QMainWindow):
             )
 
         service_enabled = bool(self.connected_device)
+        self.device_reboot.setEnabled(service_enabled)
+        self.device_shutdown.setEnabled(service_enabled)
+        self.tx_open_folder.setEnabled(
+            service_enabled and bool(self._opened_folder)
+        )
         for action in (
             self.service_install, self.service_start, self.service_stop,
             self.service_restart, self.service_enable, self.service_disable,
@@ -1168,6 +1340,7 @@ class MainWindow(QMainWindow):
                         return
 
         self.ssh.disconnect_device()
+        self._cancel_auto_reconnect()
         self.transfer.cancel()
 
         event.accept()
